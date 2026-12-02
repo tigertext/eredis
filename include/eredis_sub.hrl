@@ -37,5 +37,8 @@
           batch_size = 1 :: pos_integer(),
 
           interval :: integer() | undefined,
-          tref :: reference() | undefined
+          tref :: reference() | undefined,
+          
+          %% Whether to use SSL connection
+          is_ssl = false :: boolean()
 }).
