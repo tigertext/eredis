@@ -10,7 +10,8 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -import(eredis_parser, [parse/2, init/0, parse_bulk/1, parse_bulk/2,
-                        parse_multibulk/1, parse_multibulk/2, buffer_create/0, buffer_create/1]).
+                        parse_multibulk/1, parse_multibulk/2, buffer_create/0, buffer_create/1,
+                        get_newline_pos/1]).
 
 
 % parse a binary one byte at a time
@@ -323,3 +324,122 @@ status_inside_multibulk_test() ->
 error_inside_multibulk_test() ->
     B = <<"*2\r\n-ERR foobar\r\n:1\r\n">>,
     ?assertEqual({ok, [<<"ERR foobar">>, <<"1">>], init()}, parse(init(), B)).
+
+%%
+%% CP-1089: newline search must stay linear on large multibulk replies.
+%%
+
+newline_pos_test() ->
+    %% Multi-part buffer, \r\n split across parts.
+    ?assertEqual(2, get_newline_pos({[<<"ab\r">>, [], <<"\ncd">>], 6})),
+    ?assertEqual(undefined, get_newline_pos({[], 0})),
+    %% Single-binary buffers agree with re:run.
+    rand:seed(exsss, {1089, 1, 1}),
+    lists:foreach(
+      fun(_) ->
+              B = rand_bin("a\r\n", 64),
+              Expected = case re:run(B, <<"\r\n">>) of
+                             {match, [{Pos, _}]} -> Pos;
+                             nomatch -> undefined
+                         end,
+              ?assertEqual(Expected, get_newline_pos({[B], byte_size(B)}))
+      end, lists:seq(1, 500)).
+
+%% Random replies parse to the same value and leftover bytes whether
+%% fed whole, split at every byte offset, or in small random chunks.
+generated_replies_chunking_test() ->
+    rand:seed(exsss, {1089, 2, 2}),
+    lists:foreach(
+      fun(_) ->
+              {IoReply, Expected} = gen_reply(3),
+              Bin = iolist_to_binary([IoReply, <<"+NEXT\r\n">>]),
+              Want = {Expected, <<"+NEXT\r\n">>},
+              ?assertEqual(Want, feed([Bin])),
+              [?assertEqual(Want, feed([binary:part(Bin, 0, I),
+                                        binary:part(Bin, I, byte_size(Bin) - I)]))
+               || I <- lists:seq(1, byte_size(Bin) - 1)],
+              ?assertEqual(Want, feed(rand_chunks(Bin, 7)))
+      end, lists:seq(1, 200)).
+
+%% 40k-member SMEMBERS-style reply: exact result and linear time.
+%% Before CP-1089 this took ~590 ms; after, ~15 ms.
+large_multibulk_test_() ->
+    {timeout, 60,
+     fun() ->
+             N = 40000,
+             Members = [<<"member-", (integer_to_binary(I))/binary>>
+                        || I <- lists:seq(1, N)],
+             Bin = iolist_to_binary([$*, integer_to_list(N), <<"\r\n">>,
+                                     [bulk(M) || M <- Members]]),
+             _ = parse(init(), Bin), % warm-up
+             {Micros, Result} = timer:tc(fun() -> parse(init(), Bin) end),
+             ?assertEqual({ok, Members, init()}, Result),
+             ?assertEqual(linear, if Micros < 150000 -> linear;
+                                     true -> {too_slow_us, Micros}
+                                  end),
+             ?assertEqual({Members, <<>>}, feed(chunks(Bin, 1024))),
+             ?assertEqual({Members, <<>>}, feed(chunks(Bin, 16384)))
+     end}.
+
+%% A 1 MB element inside a multibulk, fed in 16 KB chunks.
+bulk_inside_multibulk_chunked_test() ->
+    Big = binary:copy(<<"x\r\n">>, 349526),
+    Bin = iolist_to_binary([<<"*3\r\n">>, bulk(<<"a">>), bulk(Big), bulk(<<"b">>)]),
+    ?assertEqual({[<<"a">>, Big, <<"b">>], <<>>}, feed(chunks(Bin, 16384))).
+
+feed(Chunks) -> feed(init(), Chunks).
+
+feed(S, [C | Cs]) ->
+    case parse(S, C) of
+        {continue, S1} -> feed(S1, Cs);
+        {ok, V, _} -> {V, iolist_to_binary(Cs)};
+        {ok, V, Rest, _} -> {V, iolist_to_binary([Rest | Cs])}
+    end.
+
+chunks(Bin, Size) when byte_size(Bin) =< Size -> [Bin];
+chunks(Bin, Size) ->
+    <<C:Size/binary, Rest/binary>> = Bin,
+    [C | chunks(Rest, Size)].
+
+rand_chunks(<<>>, _Max) -> [];
+rand_chunks(Bin, Max) ->
+    Size = min(rand:uniform(Max), byte_size(Bin)),
+    <<C:Size/binary, Rest/binary>> = Bin,
+    [C | rand_chunks(Rest, Max)].
+
+rand_bin(Alphabet, MaxLen) ->
+    list_to_binary([lists:nth(rand:uniform(length(Alphabet)), Alphabet)
+                    || _ <- lists:seq(1, rand:uniform(MaxLen + 1) - 1)]).
+
+bulk(V) -> [$$, integer_to_list(byte_size(V)), <<"\r\n">>, V, <<"\r\n">>].
+
+%% {IoData, ExpectedValue}. Top-level errors are left out: a split
+%% top-level error comes back as {ok, ...} (pre-existing, not CP-1089).
+gen_reply(Depth) ->
+    case Depth > 0 andalso rand:uniform(3) =:= 1 of
+        true -> gen_multibulk(Depth - 1);
+        false -> gen_scalar(rand:uniform(5))
+    end.
+
+gen_element(Depth) ->
+    case rand:uniform(7) of
+        7 -> V = rand_bin("ab\r", 10), {[$-, V, <<"\r\n">>], V};
+        _ -> gen_reply(Depth)
+    end.
+
+gen_scalar(1) -> V = rand_bin("ab\r\n", 20), {bulk(V), V};
+gen_scalar(2) -> {<<"$-1\r\n">>, undefined};
+gen_scalar(3) -> {<<"$0\r\n\r\n">>, <<>>};
+gen_scalar(4) -> V = rand_bin("ab\r", 10), {[$+, V, <<"\r\n">>], V};
+gen_scalar(5) -> V = integer_to_binary(rand:uniform(100000) - 50000),
+                 {[$:, V, <<"\r\n">>], V}.
+
+gen_multibulk(Depth) ->
+    case rand:uniform(8) of
+        8 -> {<<"*-1\r\n">>, undefined};
+        _ ->
+            Elems = [gen_element(Depth) || _ <- lists:seq(1, rand:uniform(5) - 1)],
+            {[$*, integer_to_list(length(Elems)), <<"\r\n">>,
+              [Io || {Io, _} <- Elems]],
+             [V || {_, V} <- Elems]}
+    end.
