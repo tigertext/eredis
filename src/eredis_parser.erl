@@ -27,7 +27,8 @@
 
 %% Exported for testing
 -export([parse_bulk/1, parse_bulk/2,
-         parse_multibulk/1, parse_multibulk/2, buffer_create/0, buffer_create/1]).
+         parse_multibulk/1, parse_multibulk/2, buffer_create/0, buffer_create/1,
+         get_newline_pos/1]).
 
 %%
 %% API
@@ -258,6 +259,14 @@ parse_simple({incomplete_simple, Buffer}, NewData0) ->
 %%
 %% INTERNAL HELPERS
 %%
+%% Fast path: a multibulk reply re-wraps the remaining data as a single
+%% binary for every element, and re:run/2 on it made parsing O(n^2)
+%% (CP-1089). binary:match/2 is a plain byte search with the same result.
+get_newline_pos({[Bin], _}) when is_binary(Bin) ->
+    case binary:match(Bin, <<?NL>>) of
+        {Pos, _} -> Pos;
+        nomatch -> undefined
+    end;
 get_newline_pos({B, _}) ->
     case re:run(B, ?NL) of
         {match, [{Pos, _}]} -> Pos;
