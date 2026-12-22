@@ -361,25 +361,34 @@ generated_replies_chunking_test() ->
               ?assertEqual(Want, feed(rand_chunks(Bin, 7)))
       end, lists:seq(1, 200)).
 
-%% 40k-member SMEMBERS-style reply: exact result and linear time.
-%% Before CP-1089 this took ~590 ms; after, ~15 ms.
+%% SMEMBERS-style replies: exact result, and parse time must grow
+%% linearly. A ratio, not a wall-clock bound, so slow CI runners and
+%% cover (which doubles the time) do not matter. 4x the elements:
+%% ~4.5x the time after CP-1089, ~13x before (quadratic).
 large_multibulk_test_() ->
-    {timeout, 60,
+    {timeout, 120,
      fun() ->
-             N = 40000,
-             Members = [<<"member-", (integer_to_binary(I))/binary>>
-                        || I <- lists:seq(1, N)],
-             Bin = iolist_to_binary([$*, integer_to_list(N), <<"\r\n">>,
-                                     [bulk(M) || M <- Members]]),
-             _ = parse(init(), Bin), % warm-up
-             {Micros, Result} = timer:tc(fun() -> parse(init(), Bin) end),
-             ?assertEqual({ok, Members, init()}, Result),
-             ?assertEqual(linear, if Micros < 150000 -> linear;
-                                     true -> {too_slow_us, Micros}
-                                  end),
+             {Members, Bin} = smembers_reply(80000),
+             ?assertEqual({ok, Members, init()}, parse(init(), Bin)),
              ?assertEqual({Members, <<>>}, feed(chunks(Bin, 1024))),
-             ?assertEqual({Members, <<>>}, feed(chunks(Bin, 16384)))
+             ?assertEqual({Members, <<>>}, feed(chunks(Bin, 16384))),
+             Small = parse_time(20000),
+             Large = parse_time(80000),
+             ?assertEqual(linear, if Large < 8 * Small -> linear;
+                                     true -> {not_linear_us, Small, Large}
+                                  end)
      end}.
+
+smembers_reply(N) ->
+    Members = [<<"member-", (integer_to_binary(I))/binary>> || I <- lists:seq(1, N)],
+    {Members, iolist_to_binary([$*, integer_to_list(N), <<"\r\n">>,
+                                [bulk(M) || M <- Members]])}.
+
+%% Best of 3, in microseconds.
+parse_time(N) ->
+    {_, Bin} = smembers_reply(N),
+    lists:min([element(1, timer:tc(fun() -> parse(init(), Bin) end))
+               || _ <- lists:seq(1, 3)]).
 
 %% A 1 MB element inside a multibulk, fed in 16 KB chunks.
 bulk_inside_multibulk_chunked_test() ->
