@@ -213,6 +213,31 @@ readonly_sent_after_select_and_on_reconnect_test() ->
     eredis:stop(C),
     gen_tcp:close(L).
 
+%% A handshake failure on (re)connect must close the socket it opened:
+%% reconnect_loop/2 retries in the same process, so an open socket per
+%% failed attempt would leak until the client stops.
+readonly_rejected_closes_socket_test() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {packet, line}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(L),
+    Self = self(),
+    Server = spawn_link(fun() -> [readonly_reject_once(L, Self, N) || N <- [1, 2]] end),
+    {ok, C} = eredis_client:start_link("127.0.0.1", Port, undefined, "", 100, 5000,
+                                       false, [], false, true),
+    [?assertEqual({N, {error, closed}},
+                  receive {after_reject, N, R} -> {N, R} after 5000 -> {N, timeout} end)
+     || N <- [1, 2]],
+    unlink(Server),
+    exit(Server, kill),
+    eredis:stop(C),
+    gen_tcp:close(L).
+
+readonly_reject_once(L, Parent, N) ->
+    {ok, S} = gen_tcp:accept(L),
+    {ok, <<"READONLY\r\n">>} = gen_tcp:recv(S, 0, 2000),
+    ok = gen_tcp:send(S, <<"-ERR denied\r\n">>),
+    Parent ! {after_reject, N, gen_tcp:recv(S, 0, 1000)},
+    gen_tcp:close(S).
+
 readonly_handshake(Conn) ->
     [receive {cmd, Conn, Line} -> Line after 2000 -> timeout end || _ <- [1, 2]].
 

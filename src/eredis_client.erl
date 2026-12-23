@@ -339,24 +339,33 @@ connect(State) ->
 
     case open_connection(Addr, Port, ConnectOptions, State#state.connect_timeout, State#state.is_ssl) of
         {ok, Socket} ->
-            case authenticate(Socket, State#state.password, State#state.is_ssl) of
+            case handshake(Socket, State) of
                 ok ->
-                    case select_database(Socket, State#state.database, State#state.is_ssl) of
-                        ok ->
-                            case set_readonly(Socket, State#state.readonly, State#state.is_ssl) of
-                                ok ->
-                                    {ok, State#state{socket = Socket}};
-                                {error, Reason} ->
-                                    {error, {readonly_error, Reason}}
-                            end;
-                        {error, Reason} ->
-                            {error, {select_error, Reason}}
-                    end;
-                {error, Reason} ->
-                    {error, {authentication_error, Reason}}
+                    {ok, State#state{socket = Socket}};
+                {error, _} = Error ->
+                    %% reconnect_loop/2 retries in the same process: close
+                    %% the socket, or every failed attempt leaks one.
+                    close_connection(Socket, State#state.is_ssl),
+                    Error
             end;
         {error, Reason} ->
             {error, {connection_error, Reason}}
+    end.
+
+handshake(Socket, #state{is_ssl = IsSSL} = State) ->
+    case authenticate(Socket, State#state.password, IsSSL) of
+        ok ->
+            case select_database(Socket, State#state.database, IsSSL) of
+                ok ->
+                    case set_readonly(Socket, State#state.readonly, IsSSL) of
+                        ok -> ok;
+                        {error, Reason} -> {error, {readonly_error, Reason}}
+                    end;
+                {error, Reason} ->
+                    {error, {select_error, Reason}}
+            end;
+        {error, Reason} ->
+            {error, {authentication_error, Reason}}
     end.
 
 get_addr({local, Path}) ->
