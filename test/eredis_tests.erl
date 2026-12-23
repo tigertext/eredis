@@ -167,13 +167,103 @@ connection_failure_during_start_no_reconnect_test() ->
 
 connection_failure_during_start_reconnect_test() ->
     process_flag(trap_exit, true),
-    Res = eredis:start_link("localhost", 6378, 0, "", 100),
+    %% start_link/5 connects synchronously in this fork (49c714f), so ask for
+    %% the async start this test covers.
+    Res = eredis:start_link("localhost", 6378, 0, "", 100, 5000, false, [], false),
     ?assertMatch({ok, _}, Res),
     {ok, ClientPid} = Res,
     IsDead = receive {'EXIT', ClientPid, _} -> died
              after 400 -> still_alive end,
     process_flag(trap_exit, false),
     ?assertEqual(still_alive, IsDead).
+
+%% READONLY (CP-1003, CP-1093). Standalone Redis rejects READONLY ("cluster
+%% support disabled"), so a successful connect proves it was not sent.
+readonly_default_off_test() ->
+    {ok, C1} = eredis:start_link([]),
+    ?assertEqual({ok, <<"PONG">>}, eredis:q(C1, ["PING"])),
+    {ok, C2} = eredis:start_link([{readonly, false}]),
+    ?assertEqual({ok, <<"PONG">>}, eredis:q(C2, ["PING"])),
+    {ok, C3} = eredis_client:start_link("127.0.0.1", 6379, 0, "", 100, 5000,
+                                        true, [], false),
+    ?assertEqual({ok, <<"PONG">>}, eredis:q(C3, ["PING"])),
+    [eredis:stop(C) || C <- [C1, C2, C3]].
+
+readonly_rejected_test() ->
+    process_flag(trap_exit, true),
+    Res = eredis:start_link([{readonly, true}]),
+    receive {'EXIT', _, _} -> ok after 1000 -> ok end,
+    process_flag(trap_exit, false),
+    ?assertMatch({error, {_State, {readonly_error, {unexpected_data, {ok, <<"-ERR", _/binary>>}}}}}, Res).
+
+%% A fake server that answers +OK to every inline command and reports each
+%% one, so the test can see the handshake of the first connection and of the
+%% reconnect after the server closes it.
+readonly_sent_after_select_and_on_reconnect_test() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {packet, line}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(L),
+    Self = self(),
+    Server = spawn_link(fun() -> readonly_fake_server(L, Self, 1) end),
+    {ok, C} = eredis:start_link([{port, Port}, {database, 1}, {readonly, true}]),
+    ?assertEqual([<<"SELECT 1\r\n">>, <<"READONLY\r\n">>], readonly_handshake(1)),
+    Server ! close,
+    ?assertEqual([<<"SELECT 1\r\n">>, <<"READONLY\r\n">>], readonly_handshake(2)),
+    unlink(Server),
+    exit(Server, kill),
+    stop_with_reconnect_loop(C),
+    gen_tcp:close(L).
+
+%% A handshake failure on (re)connect must close the socket it opened:
+%% reconnect_loop/2 retries in the same process, so an open socket per
+%% failed attempt would leak until the client stops.
+readonly_rejected_closes_socket_test() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {packet, line}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(L),
+    Self = self(),
+    Server = spawn_link(fun() -> [readonly_reject_once(L, Self, N) || N <- [1, 2]] end),
+    {ok, C} = eredis_client:start_link("127.0.0.1", Port, undefined, "", 100, 5000,
+                                       false, [], false, true),
+    [?assertEqual({N, {error, closed}},
+                  receive {after_reject, N, R} -> {N, R} after 5000 -> {N, timeout} end)
+     || N <- [1, 2]],
+    unlink(Server),
+    exit(Server, kill),
+    stop_with_reconnect_loop(C),
+    gen_tcp:close(L).
+
+readonly_reject_once(L, Parent, N) ->
+    {ok, S} = gen_tcp:accept(L),
+    {ok, <<"READONLY\r\n">>} = gen_tcp:recv(S, 0, 2000),
+    ok = gen_tcp:send(S, <<"-ERR denied\r\n">>),
+    Parent ! {after_reject, N, gen_tcp:recv(S, 0, 1000)},
+    gen_tcp:close(S).
+
+%% eredis:stop/1 exits the client with reason normal, which does not stop a
+%% linked reconnect_loop/2; shutdown does, so it cannot outlive the test.
+stop_with_reconnect_loop(C) ->
+    unlink(C),
+    Ref = erlang:monitor(process, C),
+    exit(C, shutdown),
+    receive {'DOWN', Ref, process, C, _} -> ok after 2000 -> error(client_alive) end.
+
+readonly_handshake(Conn) ->
+    [receive {cmd, Conn, Line} -> Line after 2000 -> timeout end || _ <- [1, 2]].
+
+readonly_fake_server(L, Parent, Conn) ->
+    {ok, S} = gen_tcp:accept(L),
+    readonly_fake_loop(L, S, Parent, Conn).
+
+readonly_fake_loop(L, S, Parent, Conn) ->
+    ok = inet:setopts(S, [{active, once}]),
+    receive
+        {tcp, S, Line} ->
+            Parent ! {cmd, Conn, Line},
+            ok = gen_tcp:send(S, <<"+OK\r\n">>),
+            readonly_fake_loop(L, S, Parent, Conn);
+        close ->
+            gen_tcp:close(S),
+            readonly_fake_server(L, Parent, Conn + 1)
+    end.
 
 tcp_closed_test() ->
     C = c(),
@@ -184,23 +274,29 @@ tcp_closed_no_reconnect_test() ->
     tcp_closed_rig(C).
 
 tcp_closed_rig(C) ->
-    %% fire async requests to add to redis client queue and then trick
-    %% the client into thinking the connection to redis has been
-    %% closed. This behavior can be observed when Redis closes an idle
-    %% connection just as a traffic burst starts.
-    DoSend = fun(tcp_closed) ->
-                     C ! {tcp_closed, fake_socket};
-                (Cmd) ->
-                     eredis:q(C, Cmd)
-             end,
-    %% attach an id to each message for later
-    Msgs = [{1, ["GET", "foo"]},
-            {2, ["GET", "bar"]},
-            {3, tcp_closed}],
-    Pids = [ remote_query(DoSend, M) || M <- Msgs ],
+    %% Queue two requests on the client, then trick it into thinking the
+    %% connection to redis has been closed. This behavior can be observed
+    %% when Redis closes an idle connection just as a traffic burst starts.
+    %% The client is suspended until both requests sit in its mailbox, so
+    %% the fake close always lands after them and before any Redis reply
+    %% (nothing reaches the socket until the client resumes).
+    ok = sys:suspend(C),
+    Pids = [ remote_query(fun(Cmd) -> eredis:q(C, Cmd) end, M)
+             || M <- [{1, ["GET", "foo"]}, {2, ["GET", "bar"]}] ],
+    ok = wait_for_queue_len(C, 2, 100),
+    C ! {tcp_closed, fake_socket},
+    ok = sys:resume(C),
     Results = gather_remote_queries(Pids),
     ?assertEqual({error, tcp_closed}, proplists:get_value(1, Results)),
     ?assertEqual({error, tcp_closed}, proplists:get_value(2, Results)).
+
+wait_for_queue_len(_Pid, _Len, 0) ->
+    {error, queue_len_timeout};
+wait_for_queue_len(Pid, Len, Tries) ->
+    case process_info(Pid, message_queue_len) of
+        {message_queue_len, N} when N >= Len -> ok;
+        _ -> timer:sleep(10), wait_for_queue_len(Pid, Len, Tries - 1)
+    end.
 
 remote_query(Fun, {Id, Cmd}) ->
     Parent = self(),
