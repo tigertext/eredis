@@ -210,7 +210,7 @@ readonly_sent_after_select_and_on_reconnect_test() ->
     ?assertEqual([<<"SELECT 1\r\n">>, <<"READONLY\r\n">>], readonly_handshake(2)),
     unlink(Server),
     exit(Server, kill),
-    eredis:stop(C),
+    stop_with_reconnect_loop(C),
     gen_tcp:close(L).
 
 %% A handshake failure on (re)connect must close the socket it opened:
@@ -228,7 +228,7 @@ readonly_rejected_closes_socket_test() ->
      || N <- [1, 2]],
     unlink(Server),
     exit(Server, kill),
-    eredis:stop(C),
+    stop_with_reconnect_loop(C),
     gen_tcp:close(L).
 
 readonly_reject_once(L, Parent, N) ->
@@ -237,6 +237,14 @@ readonly_reject_once(L, Parent, N) ->
     ok = gen_tcp:send(S, <<"-ERR denied\r\n">>),
     Parent ! {after_reject, N, gen_tcp:recv(S, 0, 1000)},
     gen_tcp:close(S).
+
+%% eredis:stop/1 exits the client with reason normal, which does not stop a
+%% linked reconnect_loop/2; shutdown does, so it cannot outlive the test.
+stop_with_reconnect_loop(C) ->
+    unlink(C),
+    Ref = erlang:monitor(process, C),
+    exit(C, shutdown),
+    receive {'DOWN', Ref, process, C, _} -> ok after 2000 -> error(client_alive) end.
 
 readonly_handshake(Conn) ->
     [receive {cmd, Conn, Line} -> Line after 2000 -> timeout end || _ <- [1, 2]].
