@@ -177,6 +177,61 @@ connection_failure_during_start_reconnect_test() ->
     process_flag(trap_exit, false),
     ?assertEqual(still_alive, IsDead).
 
+%% READONLY (CP-1003, CP-1093). Standalone Redis rejects READONLY ("cluster
+%% support disabled"), so a successful connect proves it was not sent.
+readonly_default_off_test() ->
+    {ok, C1} = eredis:start_link([]),
+    ?assertEqual({ok, <<"PONG">>}, eredis:q(C1, ["PING"])),
+    {ok, C2} = eredis:start_link([{readonly, false}]),
+    ?assertEqual({ok, <<"PONG">>}, eredis:q(C2, ["PING"])),
+    {ok, C3} = eredis_client:start_link("127.0.0.1", 6379, 0, "", 100, 5000,
+                                        true, [], false),
+    ?assertEqual({ok, <<"PONG">>}, eredis:q(C3, ["PING"])),
+    [eredis:stop(C) || C <- [C1, C2, C3]].
+
+readonly_rejected_test() ->
+    process_flag(trap_exit, true),
+    Res = eredis:start_link([{readonly, true}]),
+    receive {'EXIT', _, _} -> ok after 1000 -> ok end,
+    process_flag(trap_exit, false),
+    ?assertMatch({error, {_State, {readonly_error, {unexpected_data, {ok, <<"-ERR", _/binary>>}}}}}, Res).
+
+%% A fake server that answers +OK to every inline command and reports each
+%% one, so the test can see the handshake of the first connection and of the
+%% reconnect after the server closes it.
+readonly_sent_after_select_and_on_reconnect_test() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {packet, line}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(L),
+    Self = self(),
+    Server = spawn_link(fun() -> readonly_fake_server(L, Self, 1) end),
+    {ok, C} = eredis:start_link([{port, Port}, {database, 1}, {readonly, true}]),
+    ?assertEqual([<<"SELECT 1\r\n">>, <<"READONLY\r\n">>], readonly_handshake(1)),
+    Server ! close,
+    ?assertEqual([<<"SELECT 1\r\n">>, <<"READONLY\r\n">>], readonly_handshake(2)),
+    unlink(Server),
+    exit(Server, kill),
+    eredis:stop(C),
+    gen_tcp:close(L).
+
+readonly_handshake(Conn) ->
+    [receive {cmd, Conn, Line} -> Line after 2000 -> timeout end || _ <- [1, 2]].
+
+readonly_fake_server(L, Parent, Conn) ->
+    {ok, S} = gen_tcp:accept(L),
+    readonly_fake_loop(L, S, Parent, Conn).
+
+readonly_fake_loop(L, S, Parent, Conn) ->
+    ok = inet:setopts(S, [{active, once}]),
+    receive
+        {tcp, S, Line} ->
+            Parent ! {cmd, Conn, Line},
+            ok = gen_tcp:send(S, <<"+OK\r\n">>),
+            readonly_fake_loop(L, S, Parent, Conn);
+        close ->
+            gen_tcp:close(S),
+            readonly_fake_server(L, Parent, Conn + 1)
+    end.
+
 tcp_closed_test() ->
     C = c(),
     tcp_closed_rig(C).
